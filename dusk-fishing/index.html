@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gloaming Pond — a dusk fishing prototype</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #07091a; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
+  canvas { display: block; max-width: 100vw; max-height: 100vh; aspect-ratio: 16 / 9; width: 100vw; touch-action: none; image-rendering: auto; }
+</style>
+</head>
+<body>
+<canvas id="c" width="960" height="540"></canvas>
+<script>
+(() => {
+'use strict';
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+const W = 960, H = 540, HORIZON = 250;
+
+// ---------- Time ----------
+const GAME_MIN_PER_SEC = 4;          // 1 real second = 4 game minutes
+const DUSK_SLOWDOWN = 0.5;            // golden hour lingers: dusk lasts ~60 real seconds
+const FAST_MULT = 12;                 // hold F while idle to let time pass
+const DUSK_START = 18, DUSK_END = 20; // the golden window
+let hour = 15.0;                      // start mid-afternoon so dusk arrives in ~45s
+const isDusk = h => h >= DUSK_START && h < DUSK_END;
+const inRange = (h, [a, b]) => h >= a && h < b;
+function phaseName(h) {
+  if (isDusk(h)) return 'Dusk';
+  if (h >= 5 && h < 7) return 'Dawn';
+  if (h >= 7 && h < 12) return 'Morning';
+  if (h >= 12 && h < 18) return 'Afternoon';
+  if (h >= 20 && h < 22) return 'Evening';
+  return 'Night';
+}
+function clockText(h) {
+  const hh = Math.floor(h), mm = Math.floor((h - hh) * 60);
+  return String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
+}
+
+// ---------- Fish ----------
+// dusk:true fish ONLY bite between DUSK_START and DUSK_END.
+const FISH = [
+  { id: 'perch',   name: 'Reed Perch',    hours: [[5, 21]],          w: 30, diff: 0.20, kg: [0.2, 0.7],  color: '#9fb86a', tier: 'Common' },
+  { id: 'bream',   name: 'Mud Bream',     hours: [[0, 24]],          w: 22, diff: 0.28, kg: [0.4, 1.4],  color: '#8a7a5a', tier: 'Common' },
+  { id: 'dace',    name: 'Silver Dace',   hours: [[7, 17]],          w: 20, diff: 0.32, kg: [0.1, 0.5],  color: '#c8d4dc', tier: 'Common' },
+  { id: 'eel',     name: 'Pale Eel',      hours: [[20, 24], [0, 5]], w: 22, diff: 0.42, kg: [0.5, 2.0],  color: '#b8b8a0', tier: 'Uncommon' },
+  { id: 'catfish', name: 'Moon Catfish',  hours: [[21, 24], [0, 4]], w: 8,  diff: 0.55, kg: [2.0, 7.0],  color: '#8c94b8', tier: 'Uncommon' },
+  { id: 'duskfin', name: 'Duskfin Trout', dusk: true,                w: 22, diff: 0.50, kg: [1.0, 3.5],  color: '#ff9a5a', tier: 'Rare' },
+  { id: 'koi',     name: 'Ember Koi',     dusk: true,                w: 12, diff: 0.62, kg: [2.0, 6.0],  color: '#ff5a3a', tier: 'Rare' },
+  { id: 'pike',    name: 'Gloaming Pike', dusk: true,                w: 5,  diff: 0.82, kg: [6.0, 15.0], color: '#e0b0ff', tier: 'Legendary' },
+];
+const TIER_COLOR = { Common: '#cfd8e3', Uncommon: '#7fd7ff', Rare: '#ffb347', Legendary: '#e7a6ff' };
+const canBite = (f, h) => f.dusk ? isDusk(h) : f.hours.some(r => inRange(h, r));
+function pickFish(h) {
+  const pool = FISH.filter(f => canBite(f, h));
+  let total = pool.reduce((s, f) => s + f.w, 0), r = Math.random() * total;
+  for (const f of pool) { if ((r -= f.w) <= 0) return f; }
+  return pool[0];
+}
+
+// ---------- Journal (persisted) ----------
+const SAVE_KEY = 'gloaming-pond-journal-v1';
+let journal = {};
+try { journal = JSON.parse(localStorage.getItem(SAVE_KEY)) || {}; } catch { journal = {}; }
+const saveJournal = () => { try { localStorage.setItem(SAVE_KEY, JSON.stringify(journal)); } catch {} };
+
+// ---------- Input ----------
+let held = false, pressed = false, fastHeld = false, showJournal = false;
+const press = () => { if (!held) pressed = true; held = true; };
+const release = () => { held = false; };
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); if (!e.repeat) press(); }
+  if (e.code === 'KeyF') fastHeld = true;
+  if (e.code === 'KeyJ' && !e.repeat) showJournal = !showJournal;
+});
+addEventListener('keyup', e => {
+  if (e.code === 'Space') release();
+  if (e.code === 'KeyF') fastHeld = false;
+});
+function canvasPoint(e) {
+  const r = cv.getBoundingClientRect();
+  return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height };
+}
+const BTN_WAIT = { x: W - 128, y: H - 52, w: 112, h: 36 };
+const BTN_BOOK = { x: W - 248, y: H - 52, w: 112, h: 36 };
+const hit = (p, b) => p.x >= b.x && p.x <= b.x + b.w && p.y >= b.y && p.y <= b.y + b.h;
+let fastPointer = null;
+cv.addEventListener('pointerdown', e => {
+  const p = canvasPoint(e);
+  if (hit(p, BTN_WAIT)) { fastPointer = e.pointerId; fastHeld = true; return; }
+  if (hit(p, BTN_BOOK)) { showJournal = !showJournal; return; }
+  if (showJournal) { showJournal = false; return; }
+  press();
+});
+addEventListener('pointerup', e => {
+  if (e.pointerId === fastPointer) { fastHeld = false; fastPointer = null; return; }
+  release();
+});
+addEventListener('blur', () => { held = false; fastHeld = false; });
+
+// ---------- Game state ----------
+// states: idle → charging → casting → waiting → bite → reeling → result → idle
+let state = 'idle', stateT = 0;
+let power = 0, powerDir = 1;
+const ROD_TIP = { x: 214, y: 196 };
+let bobber = { x: 0, y: 0, tx: 0, ty: 0, sx: 0, sy: 0, dip: 0 };
+let biteAt = 0, nibbles = [], hooked = null;
+let tension = 0, progress = 0, surgeT = 0, surgeCD = 0;
+let result = null;
+let toast = { text: '', t: 0, color: '#fff' };
+const say = (text, color = '#fff', t = 2.6) => { toast = { text, t, color }; };
+const setState = s => { state = s; stateT = 0; };
+const rand = (a, b) => a + Math.random() * (b - a);
+
+function bobberRest(p) { return { x: 290 + p * 590, y: 492 - p * 205 }; }
+
+// decorative fish shadows
+const shadows = Array.from({ length: 7 }, () => newShadow(false));
+function newShadow(golden) {
+  return { x: rand(260, 940), y: rand(300, 520), vx: rand(12, 30) * (Math.random() < .5 ? -1 : 1),
+           s: rand(0.6, 1.3), golden, phase: rand(0, 6.28), life: golden ? rand(6, 12) : Infinity };
+}
+let goldenSpawn = 0;
+const stars = Array.from({ length: 90 }, () => ({ x: rand(0, W), y: rand(0, HORIZON - 20), r: rand(0.5, 1.6), tw: rand(0, 6.28) }));
+
+// ---------- Update ----------
+function update(dt) {
+  stateT += dt;
+  if (toast.t > 0) toast.t -= dt;
+
+  // time flows always; fast-forward only while idle and not reading the journal
+  const fast = fastHeld && state === 'idle' && !showJournal;
+  hour = (hour + dt * GAME_MIN_PER_SEC * (fast ? FAST_MULT : isDusk(hour) ? DUSK_SLOWDOWN : 1) / 60) % 24;
+
+  // shadows
+  for (const s of shadows) {
+    s.x += s.vx * dt * (s.golden ? 1.4 : 1); s.phase += dt * 3;
+    if (s.x < 240 || s.x > 950) s.vx *= -1;
+    s.life -= dt;
+  }
+  for (let i = shadows.length - 1; i >= 0; i--) if (shadows[i].life <= 0) shadows.splice(i, 1);
+  if (isDusk(hour) && (goldenSpawn -= dt) <= 0) { shadows.push(newShadow(true)); goldenSpawn = rand(2, 4); }
+
+  if (showJournal) { pressed = false; return; }
+
+  switch (state) {
+    case 'idle':
+      if (pressed) { setState('charging'); power = 0; powerDir = 1; }
+      break;
+    case 'charging':
+      power += powerDir * dt * 1.1;
+      if (power > 1) { power = 1; powerDir = -1; } else if (power < 0) { power = 0; powerDir = 1; }
+      if (!held) {
+        const rest = bobberRest(power);
+        bobber = { x: ROD_TIP.x, y: ROD_TIP.y, sx: ROD_TIP.x, sy: ROD_TIP.y, tx: rest.x, ty: rest.y, dip: 0 };
+        setState('casting');
+      }
+      break;
+    case 'casting': {
+      const k = Math.min(1, stateT / 0.75);
+      bobber.x = bobber.sx + (bobber.tx - bobber.sx) * k;
+      bobber.y = bobber.sy + (bobber.ty - bobber.sy) * k - Math.sin(k * Math.PI) * 140;
+      if (k >= 1) {
+        setState('waiting');
+        biteAt = rand(2.5, 7);
+        nibbles = Array.from({ length: Math.floor(rand(0, 3)) }, () => rand(0.8, biteAt - 0.6)).sort((a, b) => a - b);
+        if (isDusk(hour)) say('The water glows... something big is stirring.', '#ffcf8a');
+      }
+      break;
+    }
+    case 'waiting': {
+      bobber.dip = 0;
+      for (const n of nibbles) if (stateT > n && stateT < n + 0.25) bobber.dip = 3;
+      if (pressed) { say('Too early — reeled in an empty hook.', '#aab'); setState('idle'); break; }
+      if (stateT >= biteAt) { hooked = pickFish(hour); setState('bite'); }
+      break;
+    }
+    case 'bite': {
+      bobber.dip = 12 + Math.sin(stateT * 40) * 3;
+      const windowS = 0.95 - hooked.diff * 0.35;
+      if (pressed) {
+        tension = 0.3; progress = 0.25; surgeT = 0; surgeCD = rand(1, 2.5);
+        setState('reeling');
+      } else if (stateT > windowS) {
+        say(hooked.dusk ? 'Something huge slipped the hook...' : 'Missed it. The bobber settles.', '#aab');
+        setState('idle');
+      }
+      break;
+    }
+    case 'reeling': {
+      const d = hooked.diff;
+      if (surgeT > 0) surgeT -= dt;
+      else if ((surgeCD -= dt) <= 0) { surgeT = rand(0.4, 0.6 + d); surgeCD = rand(1.8, 4.2) - d * 1.2; }
+      const surging = surgeT > 0;
+      if (held) {
+        tension += (0.42 + d * 0.35 + (surging ? 0.6 + d * 0.9 : 0)) * dt;
+        progress += (0.2 - d * 0.08) * (tension > 0.82 ? 0.35 : 1) * dt;
+      } else {
+        tension -= 0.75 * dt;
+        progress -= (0.04 + d * 0.1) * dt;
+      }
+      if (surging) progress -= (0.05 + d * 0.12) * dt;
+      tension = Math.max(0, tension);
+      const rest = bobberRest(power), dock = { x: 250, y: 440 };
+      bobber.x = rest.x + (dock.x - rest.x) * progress + (surging ? rand(-3, 3) : 0);
+      bobber.y = rest.y + (dock.y - rest.y) * progress + Math.sin(stateT * 9) * 2;
+      bobber.dip = 8;
+      if (tension >= 1) { say('SNAP! The line broke.', '#ff7a7a'); setState('idle'); }
+      else if (progress <= 0) { say('It got away...', '#aab'); setState('idle'); }
+      else if (progress >= 1) {
+        const f = hooked;
+        const kg = +(rand(f.kg[0], f.kg[1])).toFixed(2);
+        const prev = journal[f.id];
+        const isNew = !prev;
+        const isRecord = prev && kg > prev.best;
+        journal[f.id] = { count: (prev?.count || 0) + 1, best: Math.max(prev?.best || 0, kg), firstAt: prev?.firstAt || clockText(hour) };
+        saveJournal();
+        result = { f, kg, isNew, isRecord, at: clockText(hour) };
+        setState('result');
+      }
+      break;
+    }
+    case 'result':
+      if (pressed && stateT > 0.4) { result = null; setState('idle'); }
+      break;
+  }
+  pressed = false;
+}
+
+// ---------- Colour helpers ----------
+const SKY = [ // hour, top, horizon
+  [0,  '#070b1f', '#151c3a'], [4.5, '#0b1030', '#1e2550'], [5.5, '#2b3270', '#c77a6a'],
+  [6.5, '#5b8fd0', '#f6c89a'], [9, '#4f9be0', '#bfe3ff'], [16, '#4a8fd6', '#d2e8ff'],
+  [17.5, '#5574b8', '#ffd29a'], [18.5, '#4a3f8a', '#ff9a52'], [19.3, '#2c2460', '#ff5f45'],
+  [20, '#171742', '#7a3a5e'], [21.5, '#070b1f', '#151c3a'], [24, '#070b1f', '#151c3a'],
+];
+const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const mix = (a, b, t) => { const A = hex(a), B = hex(b); return 'rgb(' + A.map((v, i) => Math.round(v + (B[i] - v) * t)).join(',') + ')'; };
+const mixRGB = (a, b, t) => { const A = hex(a), B = hex(b); return A.map((v, i) => v + (B[i] - v) * t); };
+function skyAt(h) {
+  for (let i = 0; i < SKY.length - 1; i++) {
+    const [h0, t0, b0] = SKY[i], [h1, t1, b1] = SKY[i + 1];
+    if (h >= h0 && h <= h1) { const t = (h - h0) / (h1 - h0); return { top: mix(t0, t1, t), bot: mix(b0, b1, t), botRGB: mixRGB(b0, b1, t), topRGB: mixRGB(t0, t1, t) }; }
+  }
+  return { top: SKY[0][1], bot: SKY[0][2], botRGB: hex(SKY[0][2]), topRGB: hex(SKY[0][1]) };
+}
+const rgb = (a, k = 1, alpha = 1) => `rgba(${a.map(v => Math.round(v * k)).join(',')},${alpha})`;
+const nightness = h => { // 0 day .. 1 night
+  if (h >= 7 && h <= 17.5) return 0;
+  if (h > 17.5 && h < 21) return (h - 17.5) / 3.5;
+  if (h >= 21 || h < 5) return 1;
+  return 1 - (h - 5) / 2;
+};
+
+// ---------- Draw ----------
+let T = 0;
+function draw() {
+  const sky = skyAt(hour), night = nightness(hour), dusk = isDusk(hour);
+
+  // sky
+  let g = ctx.createLinearGradient(0, 0, 0, HORIZON);
+  g.addColorStop(0, sky.top); g.addColorStop(1, sky.bot);
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, HORIZON);
+
+  // stars
+  if (night > 0.3) for (const s of stars) {
+    ctx.globalAlpha = (night - 0.3) / 0.7 * (0.5 + 0.5 * Math.sin(T * 2 + s.tw));
+    ctx.fillStyle = '#fff'; ctx.fillRect(s.x, s.y, s.r, s.r);
+  }
+  ctx.globalAlpha = 1;
+
+  // sun (rises 6, sets 19.5) and moon
+  const sunT = (hour - 6) / 13.5;
+  if (sunT > -0.05 && sunT < 1.05) {
+    const sx = 80 + sunT * 800, sy = HORIZON + 10 - Math.sin(Math.max(0, Math.min(1, sunT)) * Math.PI) * 200;
+    const sunCol = dusk || sunT > 0.85 ? '#ff8a4a' : '#fff4c8';
+    const glow = ctx.createRadialGradient(sx, sy, 4, sx, sy, dusk ? 140 : 70);
+    glow.addColorStop(0, sunCol); glow.addColorStop(1, 'rgba(255,180,120,0)');
+    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(sx, sy, dusk ? 140 : 70, 0, 7); ctx.fill();
+    ctx.fillStyle = sunCol; ctx.beginPath(); ctx.arc(sx, sy, 20, 0, 7); ctx.fill();
+  }
+  const moonH = (hour + 24 - 20) % 24; // rises 20:00
+  if (moonH < 10) {
+    const mt = moonH / 10, mx = 120 + mt * 720, my = HORIZON - Math.sin(mt * Math.PI) * 190;
+    ctx.fillStyle = 'rgba(230,235,255,0.9)'; ctx.beginPath(); ctx.arc(mx, my, 13, 0, 7); ctx.fill();
+    ctx.fillStyle = sky.top; ctx.beginPath(); ctx.arc(mx + 5, my - 3, 11, 0, 7); ctx.fill();
+  }
+
+  // far hills
+  const hillK = 0.35 - night * 0.2;
+  ctx.fillStyle = rgb(sky.topRGB, hillK + 0.25); hills(HORIZON, 46, 0.006, 1.3);
+  ctx.fillStyle = rgb(sky.topRGB, hillK); hills(HORIZON, 26, 0.011, 4.1);
+
+  // water
+  g = ctx.createLinearGradient(0, HORIZON, 0, H);
+  g.addColorStop(0, rgb(sky.botRGB, 0.85)); g.addColorStop(0.35, rgb(sky.topRGB, 0.7)); g.addColorStop(1, rgb(sky.topRGB, 0.3));
+  ctx.fillStyle = g; ctx.fillRect(0, HORIZON, W, H - HORIZON);
+  // sun reflection path at dusk / day
+  if (sunT > 0 && sunT < 1) {
+    const sx = 80 + sunT * 800;
+    for (let i = 0; i < 26; i++) {
+      const y = HORIZON + 4 + i * i * 0.42, w = 10 + i * 5 + Math.sin(T * 2 + i) * 8;
+      ctx.fillStyle = dusk ? `rgba(255,150,80,${0.5 - i * 0.017})` : `rgba(255,250,220,${0.25 - i * 0.009})`;
+      ctx.fillRect(sx - w / 2 + Math.sin(T + i * 1.7) * 6, y, w, 2);
+    }
+  }
+  // ripples
+  ctx.strokeStyle = `rgba(255,255,255,${0.08 + (1 - night) * 0.06})`; ctx.lineWidth = 1;
+  for (let i = 0; i < 40; i++) {
+    const y = HORIZON + 10 + ((i * 37 + T * 6) % (H - HORIZON - 10));
+    const x = (i * 211 + T * (10 + i % 5)) % (W + 80) - 40, w = 12 + (y - HORIZON) * 0.12;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + w, y); ctx.stroke();
+  }
+
+  // fish shadows
+  for (const s of shadows) {
+    const depth = (s.y - HORIZON) / (H - HORIZON), sc = s.s * (0.5 + depth * 0.8);
+    ctx.save(); ctx.translate(s.x, s.y); ctx.scale(Math.sign(s.vx) * sc, sc);
+    if (s.golden) {
+      const a = Math.min(1, s.life / 2) * (0.55 + 0.25 * Math.sin(s.phase));
+      ctx.shadowColor = '#ffb050'; ctx.shadowBlur = 18;
+      ctx.fillStyle = `rgba(255,170,80,${a})`;
+    } else ctx.fillStyle = `rgba(0,10,25,${0.22 + night * 0.1})`;
+    fishShape(Math.sin(s.phase) * 3);
+    ctx.restore();
+  }
+
+  // reeds
+  ctx.strokeStyle = rgb(sky.topRGB, 0.25); ctx.lineWidth = 2;
+  for (let i = 0; i < 28; i++) {
+    const x = 860 + (i * 13) % 110, h = 50 + (i * 29) % 60, sway = Math.sin(T * 1.2 + i) * 4;
+    ctx.beginPath(); ctx.moveTo(x, H); ctx.quadraticCurveTo(x + sway, H - h / 2, x + sway * 2, H - h); ctx.stroke();
+  }
+
+  // dock
+  ctx.fillStyle = rgb(sky.topRGB, 0.22);
+  ctx.fillRect(0, 292, 230, 16);
+  for (let x = 20; x < 230; x += 55) ctx.fillRect(x, 300, 10, H - 300);
+  ctx.fillStyle = 'rgba(255,255,255,0.05)'; for (let x = 0; x < 230; x += 23) ctx.fillRect(x, 292, 1, 16);
+
+  // fisher (silhouette)
+  ctx.fillStyle = rgb(sky.topRGB, 0.12);
+  ctx.beginPath(); ctx.ellipse(150, 262, 20, 30, -0.1, 0, 7); ctx.fill();     // body
+  ctx.beginPath(); ctx.arc(156, 222, 13, 0, 7); ctx.fill();                   // head
+  ctx.beginPath(); ctx.moveTo(138, 214); ctx.lineTo(176, 214); ctx.lineTo(164, 204); ctx.lineTo(148, 204); ctx.fill(); // hat
+  ctx.fillRect(150, 286, 40, 8); ctx.fillRect(184, 286, 8, 30);              // legs over edge
+
+  // rod
+  let tip = { ...ROD_TIP };
+  if (state === 'charging') { const a = -power * 0.9; tip = { x: 165 + Math.cos(-0.65 + a - 0.4) * 75, y: 255 + Math.sin(-0.65 + a - 0.4) * 75 }; }
+  if (state === 'reeling') { const bend = Math.min(1, tension) * 28; tip = { x: ROD_TIP.x - bend * 0.3, y: ROD_TIP.y + bend }; }
+  ctx.strokeStyle = rgb(sky.topRGB, 0.1); ctx.lineWidth = 3;
+  ctx.beginPath(); ctx.moveTo(165, 258); ctx.quadraticCurveTo((165 + tip.x) / 2, (258 + tip.y) / 2 - 6, tip.x, tip.y); ctx.stroke();
+
+  // line + bobber
+  if (['casting', 'waiting', 'bite', 'reeling'].includes(state)) {
+    const by = bobber.y + bobber.dip;
+    ctx.strokeStyle = state === 'reeling' && tension > 0.8 ? 'rgba(255,120,120,0.9)' : 'rgba(255,255,255,0.55)'; ctx.lineWidth = 1;
+    const sag = state === 'reeling' ? 20 * (1 - tension) : 40;
+    ctx.beginPath(); ctx.moveTo(tip.x, tip.y); ctx.quadraticCurveTo((tip.x + bobber.x) / 2, (tip.y + by) / 2 + sag, bobber.x, by); ctx.stroke();
+    if (state !== 'casting') {
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+      const rr = 6 + ((T * 14) % 14);
+      ctx.beginPath(); ctx.ellipse(bobber.x, bobber.y + 3, rr, rr * 0.3, 0, 0, 7); ctx.stroke();
+    }
+    ctx.fillStyle = '#ff4b3a'; ctx.beginPath(); ctx.arc(bobber.x, by - 2, 4.5, Math.PI, 0); ctx.fill();
+    ctx.fillStyle = '#f4f4f4'; ctx.beginPath(); ctx.arc(bobber.x, by - 2, 4.5, 0, Math.PI); ctx.fill();
+    if (state === 'bite') { ctx.fillStyle = '#ffe14a'; ctx.font = 'bold 28px system-ui'; ctx.textAlign = 'center'; ctx.fillText('!', bobber.x, bobber.y - 18); }
+  }
+
+  // dusk vignette tint
+  if (dusk) {
+    const k = Math.sin((hour - DUSK_START) / (DUSK_END - DUSK_START) * Math.PI);
+    ctx.fillStyle = `rgba(255,120,60,${0.07 * k})`; ctx.fillRect(0, 0, W, H);
+  }
+  ctx.fillStyle = `rgba(0,0,20,${night * 0.25})`; ctx.fillRect(0, 0, W, H);
+
+  drawHUD(dusk);
+  if (result) drawResult();
+  if (showJournal) drawJournal();
+}
+
+function hills(base, amp, freq, seed) {
+  ctx.beginPath(); ctx.moveTo(0, base);
+  for (let x = 0; x <= W; x += 8) ctx.lineTo(x, base - amp * (0.6 + 0.4 * Math.sin(x * freq + seed) * Math.sin(x * freq * 2.3 + seed * 2)));
+  ctx.lineTo(W, base); ctx.fill();
+}
+function fishShape(wag) {
+  ctx.beginPath(); ctx.ellipse(0, 0, 22, 7, 0, 0, 7); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(-18, 0); ctx.lineTo(-32, -8 + wag); ctx.lineTo(-32, 8 + wag); ctx.fill();
+}
+
+function panel(x, y, w, h, a = 0.45) { ctx.fillStyle = `rgba(8,10,28,${a})`; roundRect(x, y, w, h, 10); ctx.fill(); }
+function roundRect(x, y, w, h, r) { ctx.beginPath(); ctx.roundRect ? ctx.roundRect(x, y, w, h, r) : ctx.rect(x, y, w, h); }
+
+function drawHUD(dusk) {
+  // clock
+  panel(14, 14, 210, 56);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#fff'; ctx.font = 'bold 24px ui-monospace, Menlo, monospace';
+  ctx.fillText(clockText(hour), 28, 50);
+  ctx.font = '600 15px system-ui'; ctx.fillStyle = dusk ? '#ffb347' : '#cfd8e3';
+  ctx.fillText(phaseName(hour) + (dusk ? ' ✦ rare fish biting' : ''), 108, 48);
+
+  // time-of-day bar with the dusk window highlighted
+  const bx = 14, by = 78, bw = 210;
+  ctx.fillStyle = 'rgba(8,10,28,0.45)'; ctx.fillRect(bx, by, bw, 8);
+  ctx.fillStyle = 'rgba(255,160,70,0.85)'; ctx.fillRect(bx + DUSK_START / 24 * bw, by, (DUSK_END - DUSK_START) / 24 * bw, 8);
+  ctx.fillStyle = '#fff'; ctx.fillRect(bx + hour / 24 * bw - 1, by - 3, 3, 14);
+
+  // journal count
+  const found = FISH.filter(f => journal[f.id]).length;
+  panel(W - 150, 14, 136, 40);
+  ctx.textAlign = 'right'; ctx.fillStyle = '#fff'; ctx.font = '600 15px system-ui';
+  ctx.fillText(`Journal ${found}/${FISH.length}`, W - 28, 40);
+
+  // buttons
+  button(BTN_BOOK, 'Journal (J)', showJournal);
+  button(BTN_WAIT, fastHeld && state === 'idle' ? 'Waiting…' : 'Wait (F)', fastHeld && state === 'idle');
+
+  // hint line
+  const hints = {
+    idle: 'Hold SPACE / click to charge a cast. Hold F to let time pass.',
+    charging: 'Release to cast!',
+    casting: '', waiting: 'Wait for the bite… (pressing now reels in empty)',
+    bite: 'NOW! Press to hook it!',
+    reeling: 'Hold to reel, release to ease tension. Don’t let the line snap!',
+    result: '',
+  };
+  const hint = hints[state];
+  if (hint) {
+    ctx.textAlign = 'center'; ctx.font = (state === 'bite' ? 'bold 22px' : '15px') + ' system-ui';
+    ctx.fillStyle = state === 'bite' ? '#ffe14a' : 'rgba(255,255,255,0.85)';
+    ctx.fillText(hint, W / 2, H - 22);
+  }
+
+  // power meter
+  if (state === 'charging') {
+    panel(W / 2 - 130, H - 84, 260, 28);
+    const pg = ctx.createLinearGradient(W / 2 - 122, 0, W / 2 + 122, 0);
+    pg.addColorStop(0, '#5ad1ff'); pg.addColorStop(1, '#ffdf5a');
+    ctx.fillStyle = pg; ctx.fillRect(W / 2 - 122, H - 76, 244 * power, 12);
+  }
+
+  // reeling bars
+  if (state === 'reeling') {
+    const x = W / 2 - 160, y = H - 110;
+    panel(x - 12, y - 14, 344, 78, 0.55);
+    ctx.textAlign = 'left'; ctx.font = '600 12px system-ui'; ctx.fillStyle = '#cfd8e3';
+    ctx.fillText('TENSION', x, y - 1); ctx.fillText('DISTANCE', x, y + 35);
+    ctx.fillStyle = 'rgba(255,255,255,0.12)'; ctx.fillRect(x, y + 4, 320, 12); ctx.fillRect(x, y + 40, 320, 12);
+    ctx.fillStyle = 'rgba(255,80,80,0.35)'; ctx.fillRect(x + 320 * 0.82, y + 4, 320 * 0.18, 12);
+    ctx.fillStyle = tension > 0.82 ? '#ff5a5a' : tension > 0.6 ? '#ffc34a' : '#6fe08a';
+    ctx.fillRect(x, y + 4, 320 * Math.min(1, tension), 12);
+    ctx.fillStyle = '#7fd7ff'; ctx.fillRect(x, y + 40, 320 * Math.max(0, progress), 12);
+    if (surgeT > 0) { ctx.textAlign = 'right'; ctx.fillStyle = '#ff7a7a'; ctx.font = 'bold 13px system-ui'; ctx.fillText('IT’S PULLING!', x + 320, y - 1); }
+  }
+
+  // toast
+  if (toast.t > 0) {
+    ctx.globalAlpha = Math.min(1, toast.t * 2);
+    ctx.textAlign = 'center'; ctx.font = '600 18px system-ui';
+    const w = ctx.measureText(toast.text).width + 36;
+    panel(W / 2 - w / 2, 108, w, 36, 0.55);
+    ctx.fillStyle = toast.color; ctx.fillText(toast.text, W / 2, 132);
+    ctx.globalAlpha = 1;
+  }
+}
+
+function button(b, label, active) {
+  ctx.fillStyle = active ? 'rgba(255,170,80,0.55)' : 'rgba(8,10,28,0.5)'; roundRect(b.x, b.y, b.w, b.h, 8); ctx.fill();
+  ctx.strokeStyle = 'rgba(255,255,255,0.25)'; ctx.stroke();
+  ctx.fillStyle = '#fff'; ctx.font = '600 14px system-ui'; ctx.textAlign = 'center'; ctx.fillText(label, b.x + b.w / 2, b.y + 23);
+}
+
+function drawResult() {
+  const { f, kg, isNew, isRecord, at } = result;
+  const k = Math.min(1, stateT * 3);
+  ctx.globalAlpha = k;
+  ctx.fillStyle = 'rgba(0,0,0,0.4)'; ctx.fillRect(0, 0, W, H);
+  panel(W / 2 - 200, 140, 400, 250, 0.85);
+  ctx.strokeStyle = TIER_COLOR[f.tier]; ctx.lineWidth = 2; roundRect(W / 2 - 200, 140, 400, 250, 10); ctx.stroke();
+  ctx.save(); ctx.translate(W / 2, 222); ctx.scale(2.4, 2.4);
+  if (f.dusk) { ctx.shadowColor = f.color; ctx.shadowBlur = 14; }
+  ctx.fillStyle = f.color; fishShape(Math.sin(T * 6) * 2);
+  ctx.fillStyle = '#111'; ctx.beginPath(); ctx.arc(13, -2, 1.6, 0, 7); ctx.fill();
+  ctx.restore();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = TIER_COLOR[f.tier]; ctx.font = 'bold 13px system-ui'; ctx.fillText(f.tier.toUpperCase() + (isNew ? '  ·  NEW!' : isRecord ? '  ·  NEW RECORD' : ''), W / 2, 172);
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 28px system-ui'; ctx.fillText(f.name, W / 2, 300);
+  ctx.fillStyle = '#cfd8e3'; ctx.font = '16px system-ui'; ctx.fillText(`${kg.toFixed(2)} kg  ·  caught at ${at}`, W / 2, 328);
+  ctx.fillStyle = 'rgba(255,255,255,0.6)'; ctx.font = '13px system-ui'; ctx.fillText('Press to keep fishing', W / 2, 368);
+  ctx.globalAlpha = 1;
+}
+
+function drawJournal() {
+  ctx.fillStyle = 'rgba(0,0,0,0.55)'; ctx.fillRect(0, 0, W, H);
+  panel(150, 50, 660, 430, 0.92);
+  ctx.textAlign = 'left'; ctx.fillStyle = '#fff'; ctx.font = 'bold 22px system-ui'; ctx.fillText('Angler’s Journal', 180, 90);
+  ctx.font = '13px system-ui'; ctx.fillStyle = 'rgba(255,255,255,0.55)'; ctx.fillText('Click or press J to close', 600, 90);
+  FISH.forEach((f, i) => {
+    const y = 128 + i * 42, j = journal[f.id];
+    ctx.fillStyle = i % 2 ? 'rgba(255,255,255,0.03)' : 'rgba(255,255,255,0.06)'; ctx.fillRect(170, y - 22, 620, 38);
+    ctx.save(); ctx.translate(205, y - 4); ctx.scale(0.8, 0.8);
+    ctx.fillStyle = j ? f.color : 'rgba(255,255,255,0.15)'; fishShape(0); ctx.restore();
+    ctx.font = '600 16px system-ui'; ctx.fillStyle = j ? '#fff' : 'rgba(255,255,255,0.4)';
+    ctx.fillText(j ? f.name : '???', 250, y);
+    ctx.font = 'bold 11px system-ui'; ctx.fillStyle = TIER_COLOR[f.tier]; ctx.fillText(f.tier.toUpperCase(), 420, y);
+    ctx.font = '13px system-ui'; ctx.fillStyle = 'rgba(255,255,255,0.7)';
+    const when = f.dusk ? 'Bites only at dusk (18:00–20:00)' : f.hours.map(([a, b]) => `${a}:00–${b}:00`).join(', ');
+    ctx.fillText(j ? `${j.count} caught · best ${j.best.toFixed(2)} kg` : (f.dusk ? 'Said to rise at sundown…' : when), 520, y);
+  });
+}
+
+// ---------- Loop ----------
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000); last = now; T += dt;
+  update(dt); draw();
+  requestAnimationFrame(frame);
+}
+say('Welcome to Gloaming Pond. They say the rare ones only bite at dusk.', '#ffcf8a', 5);
+requestAnimationFrame(frame);
+})();
+</script>
+</body>
+</html>
